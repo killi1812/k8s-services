@@ -74,12 +74,11 @@ spec:
               value: "https://kupa.francvok.from.hr"
             - name: WORDPRESS_TITLE
               value: "Kuće na kupi"
-            # Prevent redirect loops behind Cloudflare Tunnel / Traefik HTTP reverse proxy
+            # Site is always served over HTTPS via Cloudflare Tunnel -> Traefik HTTP
             - name: WORDPRESS_CONFIG_EXTRA
               value: |
-                if (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
-                    $_SERVER['HTTPS'] = 'on';
-                }
+                $_SERVER['HTTPS'] = 'on';
+                $_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
           volumeMounts:
             - name: wp-content
               mountPath: /var/www/html/wp-content
