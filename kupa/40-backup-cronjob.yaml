@@ -1,0 +1,190 @@
+# Daily local-disk backup CronJob for kupa:
+#   - Sunday (or initial run): FULL backup in a new week-YYYYMMDD/ folder
+#   - Mon–Sat: INCREMENTAL wp-content delta (GNU tar --listed-incremental) + fresh MySQL dump
+#   - Retention: keeps latest 3 complete week-* folders (15–21 days) in /var/backups/kupa
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kupa-backup
+  namespace: kupa
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app: kupa-backup
+        spec:
+          restartPolicy: OnFailure
+          # Keep scheduled on the same node as kupa so RWO kupa-pvc and local /var/backups/kupa align
+          affinity:
+            podAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app: kupa
+                    topologyKey: kubernetes.io/hostname
+          initContainers:
+            # 1. Dump `kupa` database compressed with gzip using least-privilege KUPA_DB_USER
+            - name: dump-db
+              image: mysql:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  echo "==> Dumping MySQL database 'kupa' from db:3306..."
+                  mysqldump \
+                    -h db \
+                    -u "$KUPA_DB_USER" \
+                    --single-transaction \
+                    --quick \
+                    --routines \
+                    --triggers \
+                    --no-tablespaces \
+                    --set-gtid-purged=OFF \
+                    --default-character-set=utf8mb4 \
+                    kupa | gzip -c > /work/backup.sql.gz
+                  test -s /work/backup.sql.gz
+                  gzip -t /work/backup.sql.gz
+                  echo "==> SQL dump ready: $(du -h /work/backup.sql.gz | cut -f1)"
+              env:
+                - name: KUPA_DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: kupa-db-secrets
+                      key: KUPA_DB_USER
+                - name: MYSQL_PWD
+                  valueFrom:
+                    secretKeyRef:
+                      name: kupa-db-secrets
+                      key: KUPA_DB_PASSWORD
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+
+          containers:
+            # 2. Write weekly full (Sunday/first run) or daily incremental (Mon–Sat) to /var/backups/kupa
+            - name: backup
+              image: wordpress:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  BACKUP_ROOT="/backups"
+                  KEEP_WEEKS=3
+
+                  DOW="$(date -u +%w)"              # 0 = Sunday, 1..6 = Mon..Sat
+                  TODAY="$(date -u +%Y%m%d)"
+                  STAMP="$(date -u +%Y%m%d-%H%M%S)"
+
+                  LATEST_WEEK="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'week-[0-9]*' | sort -r | head -n 1 || true)"
+
+                  if [ "$DOW" = "0" ] || [ -z "$LATEST_WEEK" ] || [ ! -f "${LATEST_WEEK}/snapshot.snar" ]; then
+                    WEEK_DIR="${BACKUP_ROOT}/week-${TODAY}"
+                    mkdir -p "$WEEK_DIR"
+                    if [ ! -f "${WEEK_DIR}/snapshot.snar" ]; then
+                      MODE="full"
+                      SEQ="00"
+                    else
+                      # Second manual run on Sunday reuses today's week folder as an incremental
+                      MODE="inc"
+                      COUNT="$(find "$WEEK_DIR" -maxdepth 1 -type f -name '*-files.tar.gz' | wc -l | tr -d ' ')"
+                      SEQ="$(printf '%02d' "$COUNT")"
+                    fi
+                  else
+                    WEEK_DIR="$LATEST_WEEK"
+                    MODE="inc"
+                    COUNT="$(find "$WEEK_DIR" -maxdepth 1 -type f -name '*-files.tar.gz' | wc -l | tr -d ' ')"
+                    SEQ="$(printf '%02d' "$COUNT")"
+                  fi
+
+                  BASE_NAME="${SEQ}-${MODE}-${STAMP}"
+                  SNAR="${WEEK_DIR}/snapshot.snar"
+                  SNAR_TMP="${WEEK_DIR}/.snapshot.snar.tmp"
+                  FILES_TMP="${WEEK_DIR}/.${BASE_NAME}-files.tar.gz.tmp"
+                  DB_TMP="${WEEK_DIR}/.${BASE_NAME}-db.sql.gz.tmp"
+                  FILES_OUT="${WEEK_DIR}/${BASE_NAME}-files.tar.gz"
+                  DB_OUT="${WEEK_DIR}/${BASE_NAME}-db.sql.gz"
+
+                  cleanup() {
+                    rm -f "$SNAR_TMP" "$FILES_TMP" "$DB_TMP"
+                  }
+                  trap cleanup EXIT
+
+                  if [ -f "$SNAR" ]; then
+                    cp "$SNAR" "$SNAR_TMP"
+                  fi
+
+                  echo "==> Running ${MODE} backup (${BASE_NAME}) into ${WEEK_DIR}..."
+                  tar \
+                    --listed-incremental="$SNAR_TMP" \
+                    --no-check-device \
+                    --exclude='./cache/*' \
+                    --exclude='./ai1wm-backups/*.wpress' \
+                    --exclude='./upgrade-temp-backup/*' \
+                    -czf "$FILES_TMP" \
+                    -C /wp-content .
+
+                  cp /work/backup.sql.gz "$DB_TMP"
+                  gzip -t "$FILES_TMP"
+                  gzip -t "$DB_TMP"
+
+                  # Commit atomically only after both archives pass integrity checks
+                  mv "$DB_TMP" "$DB_OUT"
+                  mv "$FILES_TMP" "$FILES_OUT"
+                  mv "$SNAR_TMP" "$SNAR"
+
+                  echo "==> Saved:"
+                  echo "    DB:    ${DB_OUT} ($(du -h "$DB_OUT" | cut -f1))"
+                  echo "    Files: ${FILES_OUT} ($(du -h "$FILES_OUT" | cut -f1))"
+
+                  # Prune whole week-* folders older than KEEP_WEEKS
+                  OLD_WEEKS="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'week-[0-9]*' | sort -r | tail -n +$((KEEP_WEEKS + 1)) || true)"
+                  for old_dir in $OLD_WEEKS; do
+                    echo "==> Pruning expired backup week: ${old_dir}"
+                    rm -rf "$old_dir"
+                  done
+                  echo "==> Backup complete."
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                  readOnly: true
+                - name: wp-content
+                  mountPath: /wp-content
+                  readOnly: true
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: work
+              emptyDir: {}
+            - name: wp-content
+              persistentVolumeClaim:
+                claimName: kupa-pvc
+            - name: backups
+              hostPath:
+                path: /var/backups/kupa
+                type: DirectoryOrCreate

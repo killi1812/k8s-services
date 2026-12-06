@@ -19,7 +19,6 @@ metadata:
   name: kupa
   namespace: kupa
 spec:
-  replicas: 1
   strategy:
     type: RollingUpdate
   selector:
@@ -38,10 +37,10 @@ spec:
               name: http
           resources:
             requests:
-              cpu: 250m
+              cpu: 500m
               memory: 1Gi
             limits:
-              cpu: 500m
+              cpu: 1000m
               memory: 1Gi
           env:
             - name: WORDPRESS_DB_HOST
@@ -74,6 +73,46 @@ spec:
               value: "https://kupa.francvok.from.hr"
             - name: WORDPRESS_TITLE
               value: "Kuće na kupi"
+            - name: WORDPRESS_AUTH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_AUTH_KEY
+            - name: WORDPRESS_SECURE_AUTH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_SECURE_AUTH_KEY
+            - name: WORDPRESS_LOGGED_IN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_LOGGED_IN_KEY
+            - name: WORDPRESS_NONCE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_NONCE_KEY
+            - name: WORDPRESS_AUTH_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_AUTH_SALT
+            - name: WORDPRESS_SECURE_AUTH_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_SECURE_AUTH_SALT
+            - name: WORDPRESS_LOGGED_IN_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_LOGGED_IN_SALT
+            - name: WORDPRESS_NONCE_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: kupa-db-secrets
+                  key: WORDPRESS_NONCE_SALT
             # Site is always served over HTTPS via Cloudflare Tunnel -> Traefik HTTP
             - name: WORDPRESS_CONFIG_EXTRA
               value: |
@@ -139,4 +178,17 @@ spec:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 70
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 180
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
