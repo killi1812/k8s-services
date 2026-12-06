@@ -12,7 +12,7 @@ spec:
     requests:
       storage: 10Gi
 ---
-# 2. MySQL Deployment (Limited to 2Gi RAM)
+# 2. MySQL Deployment (Limited to 3Gi RAM)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,11 +38,11 @@ spec:
               name: mysql
           resources:
             requests:
-              cpu: 200m
+              cpu: 300m
               memory: 512Mi
             limits:
               cpu: 1000m
-              memory: 2Gi
+              memory: 3Gi
           env:
             - name: MYSQL_ROOT_PASSWORD
               valueFrom:
