@@ -3,7 +3,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: mysql-data-pvc
-  namespace: wordpress
+  namespace: kupa
 spec:
   accessModes:
     - ReadWriteOnce
@@ -17,7 +17,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: db
-  namespace: wordpress
+  namespace: kupa
 spec:
   replicas: 1
   strategy:
@@ -47,7 +47,7 @@ spec:
             - name: MYSQL_ROOT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: wp-db-secrets
+                  name: kupa-db-secrets
                   key: MYSQL_ROOT_PASSWORD
           startupProbe:
             exec:
@@ -90,12 +90,12 @@ spec:
           configMap:
             name: mysql-seed
 ---
-# 4. MySQL Internal Service (reachable as db:3306 inside the wordpress namespace)
+# 4. MySQL Internal Service (reachable as db:3306 inside the kupa namespace)
 apiVersion: v1
 kind: Service
 metadata:
   name: db
-  namespace: wordpress
+  namespace: kupa
 spec:
   selector:
     app: db
