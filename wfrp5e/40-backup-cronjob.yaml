@@ -1,0 +1,122 @@
+# Daily local-disk GFS backup CronJob for wfrp5e MongoDB:
+#   - Runs daily at 03:15 UTC (staggered 15 min after kupa-backup)
+#   - Writes verified gzipped mongodump archives to /var/backups/wfrp5e/{daily,weekly,monthly}
+#   - Retention: 14 daily, 4 weekly (Sundays), 6 monthly (1st of month)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: wfrp5e-backup
+  namespace: wfrp5e
+spec:
+  schedule: "15 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app: wfrp5e-backup
+        spec:
+          restartPolicy: OnFailure
+          # Keep scheduled on the same node as database so /var/backups/wfrp5e stays local to one host
+          affinity:
+            podAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app: database
+                    topologyKey: kubernetes.io/hostname
+          containers:
+            - name: backup
+              image: mongo:latest
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  BACKUP_ROOT="/backups"
+                  DB_NAME="wfrp5e"
+                  KEEP_DAILY=14
+                  KEEP_WEEKLY=4
+                  KEEP_MONTHLY=6
+
+                  mkdir -p "$BACKUP_ROOT/daily" "$BACKUP_ROOT/weekly" "$BACKUP_ROOT/monthly"
+
+                  STAMP="$(date -u +%Y%m%d-%H%M%S)"
+                  DOW="$(date -u +%w)"     # 0 = Sunday
+                  DOM="$(date -u +%d)"     # 01 = 1st of month
+                  NAME="${DB_NAME}-${STAMP}.archive.gz"
+
+                  TMP_FILE="${BACKUP_ROOT}/daily/.${NAME}.tmp"
+                  DAILY_OUT="${BACKUP_ROOT}/daily/${NAME}"
+
+                  cleanup() {
+                    rm -f "$TMP_FILE"
+                  }
+                  trap cleanup EXIT
+
+                  echo "==> Dumping MongoDB database '${DB_NAME}' from database:27017..."
+                  mongodump \
+                    --uri="mongodb://database:27017" \
+                    --db="$DB_NAME" \
+                    --archive \
+                    --gzip > "$TMP_FILE"
+
+                  test -s "$TMP_FILE"
+                  gzip -t "$TMP_FILE"
+
+                  mv "$TMP_FILE" "$DAILY_OUT"
+                  echo "==> Saved daily backup: ${DAILY_OUT} ($(du -h "$DAILY_OUT" | cut -f1))"
+
+                  # Promote to weekly on Sundays (or if weekly/ has no backups yet)
+                  WEEKLY_COUNT="$(find "$BACKUP_ROOT/weekly" -maxdepth 1 -type f -name "${DB_NAME}-*.archive.gz" | wc -l | tr -d ' ')"
+                  if [ "$DOW" = "0" ] || [ "$WEEKLY_COUNT" = "0" ]; then
+                    WEEKLY_OUT="${BACKUP_ROOT}/weekly/${NAME}"
+                    ln "$DAILY_OUT" "$WEEKLY_OUT" 2>/dev/null || cp "$DAILY_OUT" "$WEEKLY_OUT"
+                    echo "==> Promoted to weekly: ${WEEKLY_OUT}"
+                  fi
+
+                  # Promote to monthly on the 1st of the month (or if monthly/ has no backups yet)
+                  MONTHLY_COUNT="$(find "$BACKUP_ROOT/monthly" -maxdepth 1 -type f -name "${DB_NAME}-*.archive.gz" | wc -l | tr -d ' ')"
+                  if [ "$DOM" = "01" ] || [ "$MONTHLY_COUNT" = "0" ]; then
+                    MONTHLY_OUT="${BACKUP_ROOT}/monthly/${NAME}"
+                    ln "$DAILY_OUT" "$MONTHLY_OUT" 2>/dev/null || cp "$DAILY_OUT" "$MONTHLY_OUT"
+                    echo "==> Promoted to monthly: ${MONTHLY_OUT}"
+                  fi
+
+                  prune_dir() {
+                    dir="$1"
+                    keep="$2"
+                    old_files="$(find "$dir" -maxdepth 1 -type f -name "${DB_NAME}-*.archive.gz" | sort -r | tail -n +$((keep + 1)) || true)"
+                    for f in $old_files; do
+                      echo "    Pruning: $f"
+                      rm -f "$f"
+                    done
+                  }
+
+                  echo "==> Enforcing retention (daily=${KEEP_DAILY}, weekly=${KEEP_WEEKLY}, monthly=${KEEP_MONTHLY})..."
+                  prune_dir "$BACKUP_ROOT/daily" "$KEEP_DAILY"
+                  prune_dir "$BACKUP_ROOT/weekly" "$KEEP_WEEKLY"
+                  prune_dir "$BACKUP_ROOT/monthly" "$KEEP_MONTHLY"
+                  echo "==> Backup complete."
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: backups
+              hostPath:
+                path: /var/backups/wfrp5e
+                type: DirectoryOrCreate
